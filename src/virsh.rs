@@ -226,6 +226,21 @@ impl Virsh {
             .unwrap_or(false)
     }
 
+    /// Linux bridge of a network (e.g. "virbr0"), checked to be a plain
+    /// interface name.
+    pub fn net_bridge(&self, net: &str) -> Result<String, String> {
+        let out = self.call(&["net-info", "--network", net])?;
+        let br = kv(&out)
+            .get("Bridge")
+            .copied()
+            .ok_or_else(|| format!("network {net} has no bridge"))?
+            .to_string();
+        if !valid_ifname(&br) {
+            return Err(format!("network {net}: odd bridge name {br:?}"));
+        }
+        Ok(br)
+    }
+
     /// Raw table output, passed through to the user.
     pub fn table(&self, args: &[&str]) -> Result<String, String> {
         self.call(args)
@@ -250,10 +265,31 @@ impl Virsh {
         .map(|_| ())
     }
 
-    /// IP addresses from the DHCP lease (works for running VMs on libvirt networks).
+    /// IP addresses of a running VM.
+    /// system: DHCP lease of its libvirt network.
+    /// session: the VM sits on a system bridge (no session network), so ask
+    /// the host ARP table, then the system networks' DHCP leases by MAC.
     pub fn addresses(&self, name: &str) -> Result<Vec<String>, String> {
-        let out = self.call(&["domifaddr", "--domain", name, "--source", "lease"])?;
-        Ok(parse_ifaddr(&out))
+        if self.uri == Uri::System {
+            let out = self.call(&["domifaddr", "--domain", name, "--source", "lease"])?;
+            return Ok(parse_ifaddr(&out));
+        }
+        let out = self.call(&["domifaddr", "--domain", name, "--source", "arp"])?;
+        let a = parse_ifaddr(&out);
+        if !a.is_empty() {
+            return Ok(a);
+        }
+        let macs = parse_iflist_macs(&self.call(&["domiflist", "--domain", name])?);
+        let sys = Virsh::new(Uri::System);
+        let mut found = Vec::new();
+        for net in sys.net_names().unwrap_or_default() {
+            for mac in &macs {
+                if let Ok(o) = sys.call(&["net-dhcp-leases", "--network", &net, "--mac", mac]) {
+                    found.extend(parse_lease_ips(&o));
+                }
+            }
+        }
+        Ok(found)
     }
 }
 
@@ -385,13 +421,20 @@ pub fn parse_networks(xml: &str) -> Result<Vec<String>, String> {
 }
 
 /// First useful line of a virsh error, without the "error: " prefix.
+/// All error lines (virsh puts the real reason on the second one),
+/// without the "error: " prefix, joined with ": ".
 fn clean_err(stderr: &str) -> String {
-    let line = stderr
+    let parts: Vec<&str> = stderr
         .lines()
         .map(str::trim)
-        .find(|l| !l.is_empty())
-        .unwrap_or("virsh failed");
-    line.strip_prefix("error: ").unwrap_or(line).to_string()
+        .filter(|l| !l.is_empty())
+        .map(|l| l.strip_prefix("error: ").unwrap_or(l))
+        .collect();
+    if parts.is_empty() {
+        "virsh failed".into()
+    } else {
+        parts.join(": ")
+    }
 }
 
 /// "Key:   value" lines into a map.
@@ -490,6 +533,44 @@ pub fn parse_snapshot_table(text: &str) -> Vec<(String, String, String)> {
         .collect()
 }
 
+/// Linux interface name: 1-15 chars of letters, digits, '-', '_', '.'.
+pub fn valid_ifname(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 15
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+}
+
+fn is_mac(s: &str) -> bool {
+    let p: Vec<&str> = s.split(':').collect();
+    p.len() == 6
+        && p.iter()
+            .all(|x| x.len() == 2 && x.chars().all(|c| c.is_ascii_hexdigit()))
+}
+
+/// `domiflist` table: the MAC column (last field that looks like a MAC).
+fn parse_iflist_macs(out: &str) -> Vec<String> {
+    out.lines()
+        .filter_map(|l| l.split_whitespace().rev().find(|w| is_mac(w)))
+        .map(str::to_lowercase)
+        .collect()
+}
+
+/// `net-dhcp-leases` table: the "IP address" column ("192.0.2.5/24").
+fn parse_lease_ips(out: &str) -> Vec<String> {
+    out.lines()
+        .filter_map(|l| {
+            l.split_whitespace().find(|w| {
+                w.contains('/')
+                    && w.split('/')
+                        .next()
+                        .is_some_and(|a| a.parse::<std::net::Ipv4Addr>().is_ok())
+            })
+        })
+        .map(String::from)
+        .collect()
+}
+
 /// `domifaddr` table: keep the Address column of ipv4/ipv6 rows.
 pub fn parse_ifaddr(text: &str) -> Vec<String> {
     text.lines()
@@ -507,6 +588,26 @@ pub fn parse_ifaddr(text: &str) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn session_ip_parsers() {
+        let ifl = " Interface   Type     Source   Model    MAC\n\
+                   ------------------------------------------------\n \
+                   vnet0       bridge   virbr0   virtio   52:54:00:AB:cd:01\n";
+        assert_eq!(parse_iflist_macs(ifl), vec!["52:54:00:ab:cd:01"]);
+        let leases = " Expiry Time           MAC address         Protocol   IP address          Hostname   Client ID or DUID\n\
+                      ---------------------------------------------------------------------\n \
+                      2026-12-05 21:00:00   52:54:00:ab:cd:01   ipv4       10.77.150.9/24      box        -\n";
+        assert_eq!(parse_lease_ips(leases), vec!["10.77.150.9/24"]);
+        assert!(parse_lease_ips("").is_empty());
+        assert!(
+            valid_ifname("virbr0")
+                && !valid_ifname("a b")
+                && !valid_ifname("x;y")
+                && !valid_ifname("")
+        );
+        assert!(!valid_ifname("abcdefghijklmnop"));
+    }
+
     use super::*;
 
     const DOMINFO: &str = "Id:             -\nName:           test\nUUID:           1234-abcd\n\
@@ -635,5 +736,11 @@ mod tests {
             "failed to get domain 'x'"
         );
         assert_eq!(clean_err(""), "virsh failed");
+        assert_eq!(
+            clean_err(
+                "error: Failed to revert snapshot c\nerror: Cannot access storage file '/x.iso'\n\n"
+            ),
+            "Failed to revert snapshot c: Cannot access storage file '/x.iso'"
+        );
     }
 }

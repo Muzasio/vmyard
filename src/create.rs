@@ -1,5 +1,6 @@
 //! Phase 5: `image import` (base images into a pool) and `create --preset`.
 
+use crate::Uri;
 use crate::preset::{self, Preset};
 use crate::sys;
 use crate::virsh::Virsh;
@@ -199,6 +200,44 @@ pub fn user_data(host: &str, user: &str, pubkey: &str) -> String {
     )
 }
 
+/// virt-install `--network` value.
+/// system: the libvirt network itself.
+/// session: a session has no libvirt networks, so the VM joins the Linux
+/// bridge of the system network with that name (qemu-bridge-helper; the
+/// bridge must be allowed in /etc/qemu/bridge.conf).
+fn net_arg(v: &Virsh, network: &str) -> Result<String, String> {
+    if v.uri() == Uri::System {
+        return Ok(format!("network={network},model=virtio"));
+    }
+    let br = Virsh::new(Uri::System).net_bridge(network).map_err(|e| {
+        format!(
+            "session VMs use the bridge of system network {network}, \
+             but it cannot be read: {e}"
+        )
+    })?;
+    if !bridge_allowed(&br) {
+        return Err(format!(
+            "bridge {br} is not allowed for user VMs: add the line \
+             \"allow {br}\" to /etc/qemu/bridge.conf (needs root)"
+        ));
+    }
+    Ok(format!("bridge={br},model=virtio"))
+}
+
+/// `allow <br>` or `allow all` in qemu-bridge-helper's config.
+fn bridge_allowed(br: &str) -> bool {
+    std::fs::read_to_string("/etc/qemu/bridge.conf")
+        .map(|t| bridge_conf_allows(&t, br))
+        .unwrap_or(false)
+}
+
+fn bridge_conf_allows(text: &str, br: &str) -> bool {
+    text.lines().any(|l| {
+        let mut w = l.split_whitespace();
+        w.next() == Some("allow") && matches!(w.next(), Some(x) if x == br || x == "all")
+    })
+}
+
 /// cloud-init network config: DHCP on every e* NIC (eth0, ens3, enp1s0), no
 /// MAC match, so clones and restores with a new MAC still get an IP.
 /// The ID is the glob too: cloud-init's networkd renderer (Arch) writes the ID
@@ -244,6 +283,19 @@ fn create_inner(
     if v.exists(name) {
         return Err((1, format!("a VM named {name:?} already exists")));
     }
+    if !v.active_pools().unwrap_or_default().contains(&p.pool) {
+        return Err(fail(format!(
+            "pool {} is not there or not running on {} \
+             (see: vmyard --uri {} storage pools; or set pool in the preset)",
+            p.pool,
+            v.uri().as_str(),
+            if v.uri() == Uri::System {
+                "system"
+            } else {
+                "session"
+            }
+        )));
+    }
     let base = v.vol_path(&p.pool, &p.image).map_err(|e| {
         fail(format!(
             "base image {} in pool {}: {e} (use: vmyard image import)",
@@ -252,6 +304,8 @@ fn create_inner(
     })?;
     no_comma("base image", &base).map_err(fail)?;
     let (key, pubkey) = ssh_key(&p).map_err(fail)?;
+    // Fail before writing anything if the network cannot be used.
+    net_arg(v, &p.network).map_err(fail)?;
 
     // user-data in a private temp dir; virt-install reads it, then we delete it.
     let tmp = sys::cache_dir()
@@ -267,7 +321,7 @@ fn create_inner(
             "pool={},size={},backing_store={base},backing_format=qcow2,format=qcow2,bus=virtio",
             p.pool, p.disk_gib
         );
-        let net = format!("network={},model=virtio", p.network);
+        let net = net_arg(v, &p.network)?;
         let (cpus, mem) = (p.vcpus.to_string(), p.memory_mib.to_string());
         // Network matched by interface name, not MAC: clones and restores
         // (new MAC) still get DHCP.
@@ -373,6 +427,18 @@ mod tests {
         assert!(u.contains("  - name: tester\n"));
         assert!(u.contains("      - \"ssh-ed25519 AAA vmyard\"\n"));
         assert!(u.contains("ssh_pwauth: false"));
+    }
+
+    #[test]
+    fn bridge_conf() {
+        assert!(bridge_conf_allows("allow virbr0\n", "virbr0"));
+        assert!(bridge_conf_allows("# x\n  allow   all\n", "br9"));
+        assert!(!bridge_conf_allows("allow virbr0\n", "virbr1"));
+        assert!(!bridge_conf_allows(
+            "#allow virbr0\ndeny virbr0\n",
+            "virbr0"
+        ));
+        assert!(!bridge_conf_allows("allow virbr00\n", "virbr0"));
     }
 
     #[test]

@@ -62,6 +62,7 @@ pub fn create(v: &Virsh, vm: &str, snap: &str, description: Option<&str>) -> i32
             return 1;
         }
     }
+    eject_missing_media(v, vm);
     let mut args = vec!["snapshot-create-as", "--domain", vm, "--name", snap];
     if let Some(d) = description {
         if d.chars().any(char::is_control) || d.len() > 200 {
@@ -112,7 +113,43 @@ pub fn revert(v: &Virsh, vm: &str, snap: &str, yes: bool) -> i32 {
         }
         Err(e) => {
             eprintln!("error: {e}");
+            if let Ok(st) = v.state(vm) {
+                eprintln!("{vm} is now {st}");
+            }
+            if e.contains("Cannot access storage file") {
+                eprintln!(
+                    "hint: the snapshot points to a file that is gone (often the \
+                     cloud-init CD of a new VM); this snapshot cannot be used"
+                );
+            }
             1
+        }
+    }
+}
+
+/// Eject CD drives whose file is gone (virt-install deletes its cloud-init
+/// ISO after the first boot). Empty drives ("(empty)") are skipped. A snapshot that still points to the missing
+/// file can never be reverted. Only a sure "not found" counts: a file
+/// vmyard may not read (permission) is left alone.
+fn eject_missing_media(v: &Virsh, vm: &str) {
+    let Ok(disks) = v.disks(vm) else { return };
+    for d in disks
+        .iter()
+        .filter(|d| d.device == "cdrom" && d.source.starts_with('/'))
+        .filter(|d| matches!(std::path::Path::new(&d.source).try_exists(), Ok(false)))
+    {
+        match v.act(&[
+            "change-media",
+            "--domain",
+            vm,
+            "--path",
+            &d.target,
+            "--eject",
+            "--force",
+            "--current",
+        ]) {
+            Ok(_) => println!("Ejected {} (file is gone: {})", d.target, d.source),
+            Err(e) => eprintln!("warning: could not eject {}: {e}", d.target),
         }
     }
 }

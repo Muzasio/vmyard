@@ -164,7 +164,7 @@ Optional settings file `~/.config/vmyard/config.toml` (`vmyard config init` writ
 - **`copy-*` and `run` need SSH in the guest** and a known login user (stored at `create`, or set with `vmyard edit VM --guest-user NAME`).
 - **Clones keep the hostname and SSH host keys** of the original VM.
 - **`compact` only works on standalone qcow2 volumes** (no base image under it, no overlay on top, no internal snapshots).
-- **`--uri session` is untested for `create`**: the user session has no `default` pool or network.
+- **`--uri session` needs a pool and a bridge.** A user session has no pool and no libvirt network: make a pool (`virsh -c qemu:///session pool-define-as NAME dir --target DIR`, then `pool-start`) and set it as `pool` in the preset. The VM joins the bridge of the system network named in the preset (`default` = `virbr0`), which must be allowed in `/etc/qemu/bridge.conf`.
 
 ## Troubleshooting
 
@@ -177,6 +177,9 @@ Optional settings file `~/.config/vmyard/config.toml` (`vmyard config init` writ
 | `subnet in use` on `net create` | Another network or your LAN uses that range; pick another private range |
 | `still running after 60s` on `stop` | The guest ignored the shutdown request (often right after boot); try again or `vmyard force-off VM` |
 | `is in use` on `storage delete` | A VM or an overlay disk needs it; delete those first |
+| `pool X is not there or not running` | `vmyard --uri ... storage pools` to see the pools; set `pool` in the preset or the config file |
+| `bridge virbr0 is not allowed for user VMs` | Add `allow virbr0` to `/etc/qemu/bridge.conf` (as root) |
+| `Cannot access storage file ... cloudinit.iso` on `snap revert` | The snapshot was made before vmyard ejected the setup CD; it cannot be used. Delete it and make a new one |
 
 ## Status
 
@@ -188,12 +191,11 @@ Optional settings file `~/.config/vmyard/config.toml` (`vmyard config init` writ
 - Guest access: `ip`, `ssh`, `run`, `copy-in`, `copy-out`
 - `edit`, `clone`, `delete`, networks, storage, full-screen menu
 
-**Tested** on CachyOS (Arch based), kernel 7.3, libvirt 12.9, QEMU/KVM, with Arch Linux cloud images as guests: every command above on throwaway VMs, including backup and restore with zstd, clone with new MAC addresses, isolated networks, and refusals of bad input and in-use disks. 55 unit tests.
+**Tested** on CachyOS (Arch based), kernel 7.3, libvirt 12.9, QEMU/KVM, with Arch Linux cloud images as guests: every command above on throwaway VMs, including backup and restore with zstd, clone with new MAC addresses, isolated networks, and refusals of bad input and in-use disks. On `--uri session`: create, ip, run, copy, snapshot and revert, stop, zstd backup, restore, clone, delete. Every key of the full-screen menu, driven in a scripted terminal. 57 unit tests.
 
 **Not tested yet**
-- `--uri session` for `create`
 - Other distributions as host, and non-Arch guest images
-- All menu actions by hand in the full-screen menu
+- `--uri session` with a bridge other than `virbr0`
 
 ## License
 
