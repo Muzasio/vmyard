@@ -1,0 +1,20 @@
+# Rust build output
+/target/
+
+# Local settings and secrets, never uploaded
+.env
+settings.json
+*.local.json
+
+# This file is uploaded and public: generic lines only.
+
+# docs/ is local (user guide, setup, troubleshooting, docmap); only the README's images are uploaded
+/docs/*
+!/docs/images/
+
+# Program data never belongs in the repo
+*.qcow2
+*.img
+*.iso
+*.xml.bak
+

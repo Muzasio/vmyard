@@ -1,0 +1,18 @@
+[package]
+name = "vmyard"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+description = "Lightweight KVM/libvirt manager for the terminal: create, back up, snapshot and test VMs"
+license = "MIT"
+readme = "README.md"
+keywords = ["kvm", "libvirt", "qemu", "virtual-machine", "tui"]
+categories = ["command-line-utilities"]
+
+[dependencies]
+clap = { version = "4.6.10", features = ["derive"] }
+ratatui = { version = "0.30", default-features = false, features = ["crossterm", "layout-cache"] }
+roxmltree = "0.21.2"
+serde = { version = "1.0.229", features = ["derive"] }
+sha2 = "0.10"
+toml = "1.2.3"
